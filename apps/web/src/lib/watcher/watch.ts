@@ -88,6 +88,12 @@ const MAX_PAGES = 10;
  * two networks in one run the time is shared (the route divides what is left among the networks not yet run).
  */
 export const WATCH_BUDGET_MS = 40_000;
+/**
+ * How many tenants one run watches at the same time. Each tenant is mostly waiting on RPC and database answers, and the
+ * function is billed for as long as it runs, so three vaults side by side cost about what one does. Each tenant still
+ * runs under its own lease. Kept small so a run does not trip the RPC providers' rate limits (the SDK backs off on 429).
+ */
+export const WATCH_CONCURRENCY = 3;
 /** The watch lease: shorter than a Vercel function's life, so a run that died is not waited for. */
 const LEASE_SECONDS = 50;
 /** `ledger_since` answers at most this many entries (migration 0004): a full answer may not be the end of the ledger. */
@@ -403,6 +409,9 @@ export async function watchTenant(deps: WatchDeps, t: WatchTenant): Promise<Tena
       });
       if (row === undefined) return { inserted: 0, checkErrors: 0 };
       await deps.db.rpc("tenant_watch_cursor_set", { tenant_id: row.tenant_id });
+      // The chain-state checks (a key's allowance, the vault's NEAR) read nothing the list reads give, so they run
+      // alongside them instead of after them: one round of waiting on the RPC less per tenant. They never throw.
+      const statePending = stateEvents(deps, row, deps.now());
       const [spendRead, anchorRead, mandateRead, ledger] = await Promise.all([
         readPages("list_spends", row.watch_spend_from, (f, l) =>
           deps.reader.listSpends(row.vault_id, f, l),
@@ -429,7 +438,7 @@ export async function watchTenant(deps: WatchDeps, t: WatchTenant): Promise<Tena
       const a = anchorEvents(row.tenant_id, anchorRead.items, row.watch_anchor_from);
       const m = mandateEvents(row.tenant_id, mandateRead.items, row.watch_mandate_from);
       const l = refusalEvents(row.tenant_id, ledger, row.watch_ledger_seq);
-      const state = await stateEvents(deps, row, now);
+      const state = await statePending;
 
       let inserted = 0;
       let checkErrors = state.failures;
@@ -483,33 +492,38 @@ export async function watchTenantById(deps: WatchDeps, tenantId: string): Promis
  * Every tenant of the network, the ones looked at longest ago first. A tenant that throws is logged and does not stop
  * the others; it was marked as looked at when it was started (no cursor moves on a failure), so a vault that keeps
  * failing goes to the back of the queue instead of using up every run. No new tenant is started `budgetMs` (default
- * 40 s) into the run; `skipped` counts those, and they go first next time.
+ * 40 s) into the run; `skipped` counts those, and they go first next time. Up to `concurrency` tenants (default
+ * WATCH_CONCURRENCY) are watched at once, started in the listing's order.
  */
 export async function watchAll(
   deps: WatchDeps,
   budgetMs: number = WATCH_BUDGET_MS,
+  concurrency: number = WATCH_CONCURRENCY,
 ): Promise<WatchRun> {
   const tenants = await deps.db.rpc<WatchTenant[]>("tenants_for_watch", { network: deps.network });
   const started = deps.now().getTime();
   let inserted = 0;
   let errors = 0;
-  let skipped = 0;
   let checkErrors = 0;
-  for (const [i, t] of tenants.entries()) {
-    if (deps.now().getTime() - started >= budgetMs) {
-      skipped = tenants.length - i;
-      break;
+  // The next tenant to start, in the listing's order. Each lane takes the next one when it is free, until the budget is
+  // used: with one lane this is the plain loop, and a tenant is never started twice in a run.
+  let next = 0;
+  const lane = async (): Promise<void> => {
+    while (next < tenants.length && deps.now().getTime() - started < budgetMs) {
+      const t = tenants[next++] as WatchTenant;
+      try {
+        const done = await watchTenant(deps, t);
+        inserted += done.inserted;
+        checkErrors += done.checkErrors;
+      } catch (error) {
+        errors++;
+        log.error("watch.tenant_failed", { tenant: t.tenant_id, vault: t.vault_id, error });
+      }
     }
-    try {
-      const done = await watchTenant(deps, t);
-      inserted += done.inserted;
-      checkErrors += done.checkErrors;
-    } catch (error) {
-      errors++;
-      log.error("watch.tenant_failed", { tenant: t.tenant_id, vault: t.vault_id, error });
-    }
-  }
-  return { tenants: tenants.length, inserted, errors, skipped, checkErrors };
+  };
+  const lanes = Math.max(1, Math.min(Math.floor(concurrency), tenants.length));
+  await Promise.all(Array.from({ length: lanes }, lane));
+  return { tenants: tenants.length, inserted, errors, skipped: tenants.length - next, checkErrors };
 }
 
 /**
