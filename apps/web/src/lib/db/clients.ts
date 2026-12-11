@@ -13,7 +13,29 @@ export function supabaseDb(client: SupabaseClient): Db {
   };
 }
 
-const NO_SESSION = { auth: { persistSession: false, autoRefreshToken: false } } as const;
+/**
+ * The longest one database call may take. supabase-js sets no timeout of its own, so a call that hangs would keep the
+ * function (and the memory it is billed for) alive until its maxDuration. Every route's maxDuration is longer than this,
+ * so a hung call now fails as a db_error the route already handles.
+ */
+export const DB_CALL_TIMEOUT_MS = 30_000;
+
+/** fetch with a limit of `ms` on top of any signal the caller passed. */
+export function fetchWithin(ms: number): typeof fetch {
+  return (input, init) => {
+    const limit = AbortSignal.timeout(ms);
+    const signal = init?.signal ? AbortSignal.any([init.signal, limit]) : limit;
+    return fetch(input, { ...init, signal });
+  };
+}
+
+/** The fetch both database clients use. */
+export const timedFetch: typeof fetch = fetchWithin(DB_CALL_TIMEOUT_MS);
+
+const NO_SESSION = {
+  auth: { persistSession: false, autoRefreshToken: false },
+  global: { fetch: timedFetch },
+} as const;
 let service: Db | null = null;
 let anon: Db | null = null;
 

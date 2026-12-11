@@ -1,7 +1,14 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EnvError } from "@/lib/env";
-import { publicDb, serviceDb, supabaseDb } from "./clients";
+import {
+  DB_CALL_TIMEOUT_MS,
+  fetchWithin,
+  publicDb,
+  serviceDb,
+  supabaseDb,
+  timedFetch,
+} from "./clients";
 import { DbError } from "./port";
 
 /** Only `rpc` is used by the port; the rest of the client is out of scope here. */
@@ -84,5 +91,47 @@ describe("serviceDb / publicDb", () => {
     expect(serviceDb()).toBe(service);
     expect(publicDb()).toBe(anon);
     expect(anon).not.toBe(service);
+  });
+});
+
+describe("timedFetch", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("gives every database call a 30 s limit, on top of the caller's own signal", async () => {
+    const seen: (AbortSignal | null | undefined)[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: unknown, init?: RequestInit) => {
+        seen.push(init?.signal);
+        return new Response("[]");
+      }),
+    );
+    const own = new AbortController();
+    await timedFetch("http://db.test/rest/v1/rpc/x", { method: "POST", signal: own.signal });
+    await timedFetch("http://db.test/rest/v1/rpc/y");
+    expect(DB_CALL_TIMEOUT_MS).toBe(30_000);
+    expect(seen).toHaveLength(2);
+    for (const s of seen) expect(s).toBeInstanceOf(AbortSignal);
+    // The caller's abort still stops the call.
+    expect(seen[0]?.aborted).toBe(false);
+    own.abort();
+    expect(seen[0]?.aborted).toBe(true);
+  });
+
+  it("aborts a call that hangs past the limit", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        (_url: unknown, init?: RequestInit) =>
+          new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+          }),
+      ),
+    );
+    await expect(fetchWithin(20)("http://db.test/rest/v1/rpc/slow")).rejects.toMatchObject({
+      name: "TimeoutError",
+    });
   });
 });
