@@ -907,7 +907,7 @@ describe("watcher", () => {
           }),
         });
 
-      const first = await watchAll(slow());
+      const first = await watchAll(slow(), undefined, 1);
       expect(first).toEqual({ tenants: 3, inserted: 0, errors: 0, skipped: 1, checkErrors: 0 });
       expect(reads.map((r) => r.vault)).toEqual([V, "two.vaults.probarion.near"]);
       expect((await cursor(t3)).watch_last_at).toBeNull();
@@ -915,7 +915,7 @@ describe("watcher", () => {
       // The vault the run never reached goes first, then the one looked at longest ago.
       reads = [];
       clock = NOW.getTime();
-      const second = await watchAll(slow());
+      const second = await watchAll(slow(), undefined, 1);
       expect(second).toMatchObject({ tenants: 3, skipped: 1 });
       expect(reads.map((r) => r.vault)).toEqual(["three.vaults.probarion.near", V]);
       expect((await cursor(t3)).watch_last_at).not.toBeNull();
@@ -951,7 +951,7 @@ describe("watcher", () => {
         }),
       });
       // It is first in line, uses the whole run, and leaves the other two for later.
-      expect(await watchAll(d)).toEqual({
+      expect(await watchAll(d, undefined, 1)).toEqual({
         tenants: 3,
         inserted: 0,
         errors: 1,
@@ -969,7 +969,7 @@ describe("watcher", () => {
       // Next run: the two it never reached go first, and the vault that failed goes last.
       reads = [];
       clock = NOW.getTime();
-      expect(await watchAll(d)).toEqual({
+      expect(await watchAll(d, undefined, 1)).toEqual({
         tenants: 3,
         inserted: 2,
         errors: 1,
@@ -981,6 +981,86 @@ describe("watcher", () => {
         "next.vaults.probarion.near",
         "bad.vaults.probarion.near",
       ]);
+    });
+
+    it("watches up to three vaults at the same time, started in the listing's order, each once", async () => {
+      const t2 = await seedTenant(pg, { vault: "two.vaults.probarion.near", owner: "two.near" });
+      const t3 = await seedTenant(pg, {
+        vault: "three.vaults.probarion.near",
+        owner: "three.near",
+      });
+      const t4 = await seedTenant(pg, { vault: "four.vaults.probarion.near", owner: "four.near" });
+      for (const [i, id] of [tenant, t2, t3, t4].entries()) {
+        await pg.query("update tenants set created_at = $2 where id = $1", [
+          id,
+          `2026-01-0${i + 1}T00:00:00Z`,
+        ]);
+      }
+      let inFlight = 0;
+      let most = 0;
+      const d = deps({
+        reader: fakeReader({
+          listSpends: async (vault) => {
+            reads.push({ kind: "spends", vault, from: 0 });
+            inFlight++;
+            most = Math.max(most, inFlight);
+            await new Promise((r) => setTimeout(r, 20));
+            inFlight--;
+            return [];
+          },
+        }),
+      });
+      expect(await watchAll(d)).toEqual({
+        tenants: 4,
+        inserted: 0,
+        errors: 0,
+        skipped: 0,
+        checkErrors: 0,
+      });
+      expect(most).toBe(3);
+      expect(reads.map((r) => r.vault)).toEqual([
+        V,
+        "two.vaults.probarion.near",
+        "three.vaults.probarion.near",
+        "four.vaults.probarion.near",
+      ]);
+    });
+
+    it("starts no new vault on any lane once its 40 s are used, and counts the ones it left", async () => {
+      const t2 = await seedTenant(pg, { vault: "two.vaults.probarion.near", owner: "two.near" });
+      const t3 = await seedTenant(pg, {
+        vault: "three.vaults.probarion.near",
+        owner: "three.near",
+      });
+      const t4 = await seedTenant(pg, { vault: "four.vaults.probarion.near", owner: "four.near" });
+      for (const [i, id] of [tenant, t2, t3, t4].entries()) {
+        await pg.query("update tenants set created_at = $2 where id = $1", [
+          id,
+          `2026-01-0${i + 1}T00:00:00Z`,
+        ]);
+      }
+      let clock = NOW.getTime();
+      const d = deps({
+        now: () => new Date(clock),
+        reader: fakeReader({
+          listSpends: async (vault) => {
+            reads.push({ kind: "spends", vault, from: 0 });
+            clock += 25_000; // each vault takes 25 s of the run's clock
+            return [];
+          },
+        }),
+      });
+      // Two lanes start the first two vaults together; both see 50 s gone when they finish, so neither starts another.
+      expect(await watchAll(d, undefined, 2)).toEqual({
+        tenants: 4,
+        inserted: 0,
+        errors: 0,
+        skipped: 2,
+        checkErrors: 0,
+      });
+      expect(reads.map((r) => r.vault)).toEqual([V, "two.vaults.probarion.near"]);
+      expect((await cursor(t3)).watch_last_at).toBeNull();
+      expect((await cursor(t4)).watch_last_at).toBeNull();
     });
 
     it("reads the tenant's row again under the lease: a cursor moved after the listing is the one used", async () => {

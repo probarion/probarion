@@ -68,7 +68,7 @@ Use Supabase Cron (`pg_cron`) with `pg_net`: it needs no Vercel plan. It is not 
 
 To stop it: `select cron.unschedule('probarion-watch');`. The daily Vercel cron stays and keeps recording.
 
-**Vercel usage.** A call a minute is about 43,200 function calls a month, most of each spent waiting on RPC answers. If the Vercel dashboard shows the usage climbing toward what the team's Pro plan includes, make the job `*/5 * * * *` (re-run `cron.schedule` with the same name, which replaces it): alerts for chain-only changes are then up to five minutes late.
+**Vercel usage.** A call a minute is about 43,200 function calls a month, most of each spent waiting on RPC answers. The function is billed for its memory for as long as it runs, so a run watches up to three vaults at once (`WATCH_CONCURRENCY` in `lib/watcher/watch.ts`) and reads each vault's key allowances and NEAR alongside its lists: a run of three idle testnet vaults took about 12 s one vault after the other, which at one call a minute was about 190 GB-hours of the function's 2 GB a month. If the Vercel dashboard shows the usage climbing toward what the team's Pro plan includes, make the job `*/5 * * * *` (re-run `cron.schedule` with the same name, which replaces it): alerts for chain-only changes are then up to five minutes late.
 
 ## Check that it works
 
